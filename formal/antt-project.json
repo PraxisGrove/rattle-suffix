@@ -1,0 +1,6 @@
+{
+  "name": "rattle_suffix_formal",
+  "mounts": {
+    "std": "../.antt-std"
+  }
+}

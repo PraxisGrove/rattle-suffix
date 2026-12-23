@@ -1,0 +1,258 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-suffix`: Pure-Rattle Suffix Array (`SA`), Kasai $O(N)$ `LCP` Array & `FM-Index`.
+//!
+//! Zero external dependencies, zero `unsafe`:
+//! - Prefix-doubling $O(N \log^2 N)$ Suffix Array construction (`SuffixArray::build`)
+//! - Kasai $O(N)$ Longest Common Prefix (`lcp`) array & `longest_repeated_substring`
+//! - $O(M \log N)$ binary-search `count` & `locate` exact substring queries
+//! - Compact `FmIndex` (BWT + `C` table + `Occ` checkpoints) for $O(M)$ backward-search counting.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::vec::Vec;
+
+/// Suffix Array + Kasai LCP index over arbitrary byte text.
+#[derive(Clone, Debug)]
+pub struct SuffixArray {
+    text: Vec<u8>,
+    sa: Vec<usize>,
+    lcp: Vec<usize>,
+}
+
+impl SuffixArray {
+    pub fn build(input: &[u8]) -> SuffixArray {
+        let n = input.len();
+        if n == 0 {
+            return SuffixArray {
+                text: Vec::new(),
+                sa: Vec::new(),
+                lcp: Vec::new(),
+            };
+        }
+        let mut sa: Vec<usize> = (0..n).collect();
+        let mut rank: Vec<i32> = input.iter().map(|&b| b as i32).collect();
+        let mut tmp = vec![0i32; n];
+        let mut k = 1usize;
+
+        while k < n {
+            sa.sort_by(|&a, &b| {
+                let ra = (rank[a], if a + k < n { rank[a + k] } else { -1 });
+                let rb = (rank[b], if b + k < n { rank[b + k] } else { -1 });
+                ra.cmp(&rb)
+            });
+            tmp[sa[0]] = 0;
+            for i in 1..n {
+                let prev = sa[i - 1];
+                let cur = sa[i];
+                let r_prev = (rank[prev], if prev + k < n { rank[prev + k] } else { -1 });
+                let r_cur = (rank[cur], if cur + k < n { rank[cur + k] } else { -1 });
+                tmp[cur] = tmp[prev] + if r_cur > r_prev { 1 } else { 0 };
+            }
+            rank.copy_from_slice(&tmp);
+            if rank[sa[n - 1]] == (n as i32) - 1 {
+                break;
+            }
+            k <<= 1;
+        }
+
+        // Kasai O(N) LCP construction
+        let mut inv = vec![0usize; n];
+        for (i, &pos) in sa.iter().enumerate() {
+            inv[pos] = i;
+        }
+        let mut lcp = vec![0usize; n];
+        let mut h = 0usize;
+        for i in 0..n {
+            let r = inv[i];
+            if r > 0 {
+                let j = sa[r - 1];
+                while i + h < n && j + h < n && input[i + h] == input[j + h] {
+                    h += 1;
+                }
+                lcp[r] = h;
+                if h > 0 {
+                    h -= 1;
+                }
+            }
+        }
+
+        SuffixArray {
+            text: input.to_vec(),
+            sa,
+            lcp,
+        }
+    }
+
+    pub fn sa(&self) -> &[usize] {
+        &self.sa
+    }
+
+    pub fn lcp(&self) -> &[usize] {
+        &self.lcp
+    }
+
+    fn lower_bound(&self, pat: &[u8]) -> usize {
+        let mut lo = 0usize;
+        let mut hi = self.sa.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let s = &self.text[self.sa[mid]..];
+            let cmp_len = s.len().min(pat.len());
+            if &s[..cmp_len] < pat {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    fn upper_bound(&self, pat: &[u8]) -> usize {
+        let mut lo = 0usize;
+        let mut hi = self.sa.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            let s = &self.text[self.sa[mid]..];
+            let cmp_len = s.len().min(pat.len());
+            if &s[..cmp_len] <= pat {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    /// Counts occurrences of `pat` in $O(|pat| \log N)$.
+    pub fn count(&self, pat: &[u8]) -> usize {
+        if pat.is_empty() {
+            return 0;
+        }
+        self.upper_bound(pat).saturating_sub(self.lower_bound(pat))
+    }
+
+    /// Returns all sorted start byte positions of `pat` in the indexed text.
+    pub fn locate(&self, pat: &[u8]) -> Vec<usize> {
+        if pat.is_empty() {
+            return Vec::new();
+        }
+        let l = self.lower_bound(pat);
+        let r = self.upper_bound(pat);
+        let mut out: Vec<usize> = self.sa[l..r].to_vec();
+        out.sort();
+        out
+    }
+
+    /// Returns the longest substring occurring at least twice.
+    pub fn longest_repeated_substring(&self) -> &[u8] {
+        let mut best_len = 0usize;
+        let mut best_pos = 0usize;
+        for (i, &l) in self.lcp.iter().enumerate() {
+            if l > best_len {
+                best_len = l;
+                best_pos = self.sa[i];
+            }
+        }
+        &self.text[best_pos..best_pos + best_len]
+    }
+}
+
+/// Ferragina-Manzini `FM-Index` supporting $O(M)$ backward-search counting over BWT.
+#[derive(Clone, Debug)]
+pub struct FmIndex {
+    bwt: Vec<u8>,
+    c_table: [usize; 257],
+    occ_stride: usize,
+    occ_checkpoints: Vec<[usize; 257]>,
+}
+
+impl FmIndex {
+    /// Builds an `FmIndex` over `input` (appends unique sentinel `0x00` internally; input should not contain `0x00`).
+    pub fn build(input: &[u8]) -> FmIndex {
+        let mut ext = Vec::with_capacity(input.len() + 1);
+        ext.extend_from_slice(input);
+        ext.push(0u8);
+        let n = ext.len();
+        let sa = SuffixArray::build(&ext);
+        let mut bwt = Vec::with_capacity(n);
+        let mut counts = [0usize; 257];
+        for &pos in sa.sa() {
+            let ch = if pos == 0 { ext[n - 1] } else { ext[pos - 1] };
+            bwt.push(ch);
+            counts[ch as usize] += 1;
+        }
+        let mut c_table = [0usize; 257];
+        let mut acc = 0usize;
+        for sym in 0..257 {
+            c_table[sym] = acc;
+            acc += counts[sym];
+        }
+        let occ_stride = 16usize;
+        let mut occ_checkpoints = Vec::new();
+        let mut running = [0usize; 257];
+        occ_checkpoints.push(running);
+        for (i, &ch) in bwt.iter().enumerate() {
+            running[ch as usize] += 1;
+            if (i + 1) % occ_stride == 0 {
+                occ_checkpoints.push(running);
+            }
+        }
+        FmIndex {
+            bwt,
+            c_table,
+            occ_stride,
+            occ_checkpoints,
+        }
+    }
+
+    fn occ(&self, sym: u8, pos: usize) -> usize {
+        let blk = pos / self.occ_stride;
+        let mut count = self.occ_checkpoints[blk][sym as usize];
+        for &b in &self.bwt[blk * self.occ_stride..pos] {
+            if b == sym {
+                count += 1;
+            }
+        }
+        count
+    }
+
+    /// Counts occurrences of `pat` in $O(|pat|)$ time via FM backward search.
+    pub fn count(&self, pat: &[u8]) -> usize {
+        if pat.is_empty() {
+            return 0;
+        }
+        let mut l = 0usize;
+        let mut r = self.bwt.len();
+        for &ch in pat.iter().rev() {
+            let c = self.c_table[ch as usize];
+            l = c + self.occ(ch, l);
+            r = c + self.occ(ch, r);
+            if l >= r {
+                return 0;
+            }
+        }
+        r - l
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn suffix_array_lcp_locate_lrs_and_fm_index() {
+        let text = b"banana_bandana_banana";
+        let sa = SuffixArray::build(text);
+        assert_eq!(sa.count(b"ana"), 5);
+        assert_eq!(sa.locate(b"banana"), vec![0, 15]);
+        assert_eq!(sa.longest_repeated_substring(), b"ana_ban");
+
+        let fm = FmIndex::build(text);
+        assert_eq!(fm.count(b"ana"), 5);
+        assert_eq!(fm.count(b"banana"), 2);
+        assert_eq!(fm.count(b"band"), 1);
+        assert_eq!(fm.count(b"xyz"), 0);
+    }
+}
